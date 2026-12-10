@@ -1,12 +1,12 @@
 # Запуск сервера MultiTunnel
 
-Скопируйте собранный бинарник `mutltunnel-server` и серверный `config.json` в каталог на машине, где будет работать сервер. Если конфига ещё нет, скопируйте [серверный шаблон](../server/config.example.json) под именем `config.json`. Выполняйте команды из этого каталога.
+Скопируйте собранный бинарник `multitunnel-server` и серверный `config.json` в каталог на машине, где будет работать сервер. Если конфига ещё нет, скопируйте [серверный шаблон](../server/config.example.json) под именем `config.json`. Выполняйте команды из этого каталога.
 
 ## Пример расположения файлов на удаленном сервере
 
 ```text
 /home/username/multitunnel-server/
-├── mutltunnel-server
+├── multitunnel-server
 ├── config.json
 └── .tls/
     ├── server.crt
@@ -22,7 +22,7 @@ cd /home/username/multitunnel-server
 Клиент и сервер читают один и тот же `token` из своих `config.json`. Чтобы сгенерировать токен, выполните:
 
 ```bash
-./mutltunnel-server -generate-token
+./multitunnel-server -generate-token
 ```
 
 Команда печатает токен и завершается до запуска сервера. При смене токена запишите новое значение в поле `token` на верхнем уровне серверного конфига и используйте то же значение в [конфиге клиента](RUN_CLIENT.md#настройки-и-tls).
@@ -67,8 +67,8 @@ openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
 Проверить структуру конфига и запустить сервер можно отдельными командами.
 
 ```bash
-./mutltunnel-server -config config.json -check-config
-./mutltunnel-server -config config.json
+./multitunnel-server -config config.json -check-config
+./multitunnel-server -config config.json
 ```
 
 После успешного запуска сервер пишет `server listening` и адрес прослушивания. Нажмите `Ctrl+C`, чтобы завершить сервер.
