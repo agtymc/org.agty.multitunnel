@@ -1,0 +1,13 @@
+{
+  "listen_address": ":9000",
+  "token": "",
+  "tls": {
+    "cert_file": ".tls/server.crt",
+    "key_file": ".tls/server.key"
+  },
+  "egress": {
+    "mode": "direct",
+    "selection": "fastest",
+    "allow_direct_fallback": true
+  }
+}

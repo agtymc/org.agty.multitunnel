@@ -1,27 +1,34 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/netip"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
+
+	"org.agty.multitunnel/internal/frontend"
+	"org.agty.multitunnel/internal/protocol"
+	"org.agty.multitunnel/internal/tunnel"
 )
 
 type config struct {
-	ServerAddress  string           `json:"server_address"`
-	SOCKSHTTPProxy localProxyConfig `json:"socks_http_proxy"`
-	Tunnels        []tunnelConfig   `json:"tunnels"`
-}
-
-type localProxyConfig struct {
-	Address    string `json:"address"`
-	SOCKS5Port uint16 `json:"socks5_port"`
-	HTTPPort   uint16 `json:"http_port"`
-	Login      string `json:"login"`
-	Password   string `json:"password"`
+	ServerAddress  string          `json:"server_address"`
+	SOCKSHTTPProxy frontend.Config `json:"socks_http_proxy"`
+	Tunnels        []tunnelConfig  `json:"tunnels"`
+	Token          string          `json:"token"`
+	TLS            struct {
+		CAFile     string `json:"ca_file"`
+		ServerName string `json:"server_name"`
+	} `json:"tls"`
 }
 
 type tunnelConfig struct {
@@ -34,6 +41,7 @@ type tunnelConfig struct {
 
 func main() {
 	path := flag.String("config", "config.json", "path to the client JSON configuration")
+	checkOnly := flag.Bool("check-config", false, "validate configuration and exit")
 	flag.Parse()
 
 	cfg, err := loadConfig(*path)
@@ -41,6 +49,21 @@ func main() {
 		log.Fatalf("client: configuration %q: %v", *path, err)
 	}
 	fmt.Printf("client: configuration %q loaded (%d tunnels configured)\n", *path, len(cfg.Tunnels))
+	if *checkOnly {
+		return
+	}
+	if len(cfg.Token) == 0 {
+		log.Fatal("client: token is required to start tunnels")
+	}
+	tlsConfig, err := cfg.tlsConfig(filepath.Dir(*path))
+	if err != nil {
+		log.Fatalf("client: configure TLS: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runClient(ctx, cfg, tlsConfig, configuredDialer{}); err != nil {
+		log.Fatalf("client: %v", err)
+	}
 }
 
 func loadConfig(path string) (config, error) {
@@ -59,8 +82,11 @@ func loadConfig(path string) (config, error) {
 }
 
 func (cfg config) validate() error {
-	if strings.TrimSpace(cfg.ServerAddress) == "" {
-		return fmt.Errorf("server_address is required")
+	if _, _, err := tunnel.SplitAddress(cfg.ServerAddress); err != nil {
+		return fmt.Errorf("server_address: %w", err)
+	}
+	if len(cfg.Token) > protocol.MaxHelloTokenSize {
+		return fmt.Errorf("token must contain at most %d bytes", protocol.MaxHelloTokenSize)
 	}
 	proxy := cfg.SOCKSHTTPProxy
 	if !validAddress(proxy.Address) {
@@ -71,6 +97,9 @@ func (cfg config) validate() error {
 	}
 	if proxy.Password != "" && proxy.Login == "" {
 		return fmt.Errorf("socks_http_proxy.login is required when password is set")
+	}
+	if proxy.Password != "" && (len(proxy.Login) > 255 || len(proxy.Password) > 255 || strings.Contains(proxy.Login, ":")) {
+		return fmt.Errorf("socks_http_proxy credentials must fit SOCKS5 and HTTP Basic authentication")
 	}
 	if len(cfg.Tunnels) == 0 {
 		return fmt.Errorf("tunnels must contain at least one proxy")
@@ -88,8 +117,40 @@ func (cfg config) validate() error {
 		if tunnel.Password != "" && tunnel.Login == "" {
 			return fmt.Errorf("tunnels[%d].login is required when password is set", i)
 		}
+		if tunnel.Type == proxySOCKS5 && tunnel.Password != "" && (len(tunnel.Login) > 255 || len(tunnel.Password) > 255) {
+			return fmt.Errorf("tunnels[%d].SOCKS5 credentials must each contain at most 255 bytes", i)
+		}
+		if tunnel.Type == proxyHTTP && tunnel.Password != "" && strings.Contains(tunnel.Login, ":") {
+			return fmt.Errorf("tunnels[%d].HTTP Basic username cannot contain a colon", i)
+		}
 	}
 	return nil
+}
+
+func (cfg config) tlsConfig(base string) (*tls.Config, error) {
+	serverName := cfg.TLS.ServerName
+	if serverName == "" {
+		var err error
+		serverName, _, err = tunnel.SplitAddress(cfg.ServerAddress)
+		if err != nil {
+			return nil, err
+		}
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
+	if path := cfg.TLS.CAFile; path != "" {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(base, path)
+		}
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		config.RootCAs = x509.NewCertPool()
+		if !config.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("CA file contains no valid certificates")
+		}
+	}
+	return config, nil
 }
 
 func validAddress(address string) bool {

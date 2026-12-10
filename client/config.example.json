@@ -1,0 +1,21 @@
+{
+  "server_address": "203.0.113.10:9000",
+  "token": "",
+  "tls": {
+    "ca_file": ".tls/ca.crt"
+  },
+  "socks_http_proxy": {
+    "address": "127.0.0.1",
+    "socks5_port": 1080,
+    "http_port": 8080,
+    "login": "",
+    "password": ""
+  },
+  "tunnels": [
+    {
+      "type": "socks5",
+      "address": "127.0.0.1",
+      "port": 1081
+    }
+  ]
+}
