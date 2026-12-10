@@ -119,6 +119,8 @@ func (proxy *httpProxy) connect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (proxy *httpProxy) forward(w http.ResponseWriter, r *http.Request) {
+	// RoundTrip can still be forwarding the upload when the response arrives.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	req := r.Clone(r.Context())
 	req.RequestURI = ""
 	req.Host = req.URL.Host

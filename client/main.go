@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -15,7 +16,9 @@ import (
 	"strings"
 	"syscall"
 
+	"org.agty.multitunnel/internal/diagnostics"
 	"org.agty.multitunnel/internal/frontend"
+	"org.agty.multitunnel/internal/logging"
 	"org.agty.multitunnel/internal/protocol"
 	"org.agty.multitunnel/internal/tunnel"
 )
@@ -25,7 +28,11 @@ type config struct {
 	SOCKSHTTPProxy frontend.Config `json:"socks_http_proxy"`
 	Tunnels        []tunnelConfig  `json:"tunnels"`
 	Token          string          `json:"token"`
-	TLS            struct {
+	Logging        logging.Config  `json:"logging"`
+	Diagnostics    struct {
+		Socket string `json:"socket"`
+	} `json:"diagnostics"`
+	TLS struct {
 		CAFile     string `json:"ca_file"`
 		ServerName string `json:"server_name"`
 	} `json:"tls"`
@@ -48,22 +55,41 @@ func main() {
 	if err != nil {
 		log.Fatalf("client: configuration %q: %v", *path, err)
 	}
+	base := filepath.Dir(*path)
+	settings, err := cfg.Logging.Resolve(base, "client")
+	if err != nil {
+		log.Fatalf("client: configuration %q: %v", *path, err)
+	}
 	fmt.Printf("client: configuration %q loaded (%d tunnels configured)\n", *path, len(cfg.Tunnels))
 	if *checkOnly {
 		return
 	}
+	os.Exit(logging.Run(settings, func() error { return runConfiguredClient(cfg, base, settings.Path) }))
+}
+
+func runConfiguredClient(cfg config, base, logPath string) error {
 	if len(cfg.Token) == 0 {
-		log.Fatal("client: token is required to start tunnels")
+		return fmt.Errorf("token is required to start tunnels")
 	}
-	tlsConfig, err := cfg.tlsConfig(filepath.Dir(*path))
+	tlsConfig, err := cfg.tlsConfig(base)
 	if err != nil {
-		log.Fatalf("client: configure TLS: %v", err)
+		return fmt.Errorf("configure TLS: %w", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := runClient(ctx, cfg, tlsConfig, configuredDialer{}); err != nil {
-		log.Fatalf("client: %v", err)
+	state := newClientState(cfg)
+	path := diagnostics.SocketPath(cfg.Diagnostics.Socket, base)
+	api, err := diagnostics.ListenLocal(ctx, path, diagnostics.LocalAPI{
+		Client: diagnostics.Provider{State: state.snapshot, Log: logPath}, Server: state.session.OpenDiagnostics, Ping: state.session.Probe,
+		Speed: diagnostics.NewSpeedTest(state.session.OpenSpeedTest),
+	})
+	if err != nil {
+		slog.Warn("local diagnostics unavailable", "error", err)
+	} else {
+		defer api.Close()
+		slog.Info("local diagnostics listening", "socket", path)
 	}
+	return runClient(ctx, cfg, tlsConfig, configuredDialer{}, state)
 }
 
 func loadConfig(path string) (config, error) {

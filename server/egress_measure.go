@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"org.agty.multitunnel/internal/diagnostics"
 	"org.agty.multitunnel/internal/tunnel"
 )
 
@@ -64,28 +65,32 @@ func (pool *egressPool) report(ctx context.Context) {
 	}
 }
 
-func (pool *egressPool) reportStats() {
-	type snapshot struct {
-		id    string
-		rate  float64
-		stats egressStats
-	}
+func (pool *egressPool) diagnostics() []diagnostics.EgressState {
 	pool.mu.Lock()
-	snapshots := make([]snapshot, 0, len(pool.proxies)+1)
-	snapshots = append(snapshots, snapshot{stats: pool.directStats})
+	defer pool.mu.Unlock()
+	snapshots := make([]diagnostics.EgressState, 0, len(pool.proxies)+1)
+	snapshots = append(snapshots, describeEgress("", 0, pool.directStats))
 	for _, state := range pool.proxies {
-		snapshots = append(snapshots, snapshot{id: state.config.ID, rate: state.bytesPerSecond, stats: state.stats})
+		snapshots = append(snapshots, describeEgress(state.config.ID, state.bytesPerSecond, state.stats))
 	}
-	pool.mu.Unlock()
-	for _, current := range snapshots {
-		stats := current.stats
-		if stats.connections == 0 && stats.failures == 0 {
+	return snapshots
+}
+
+func describeEgress(id string, rate float64, stats egressStats) diagnostics.EgressState {
+	return diagnostics.EgressState{ProxyID: id, Direct: id == "", ActiveStreams: stats.active, Connections: stats.connections,
+		Errors: stats.failures, AuthErrors: stats.authFailures, DestinationErrors: stats.destinationFailures,
+		FallbackAttempts: stats.fallbackAttempts, Bytes: stats.bytes, BytesPerSecond: rate, LastConnectMS: stats.lastConnect.Milliseconds()}
+}
+
+func (pool *egressPool) reportStats() {
+	for _, current := range pool.diagnostics() {
+		if current.Connections == 0 && current.Errors == 0 {
 			continue
 		}
-		slog.Info("egress metrics", "proxy_id", current.id, "direct", current.id == "", "active_streams", stats.active,
-			"connections", stats.connections, "errors", stats.failures, "auth_errors", stats.authFailures,
-			"destination_errors", stats.destinationFailures, "fallback_attempts", stats.fallbackAttempts,
-			"bytes", stats.bytes, "bytes_per_second", current.rate, "last_connect_ms", stats.lastConnect.Milliseconds())
+		slog.Info("egress metrics", "proxy_id", current.ProxyID, "direct", current.Direct, "active_streams", current.ActiveStreams,
+			"connections", current.Connections, "errors", current.Errors, "auth_errors", current.AuthErrors,
+			"destination_errors", current.DestinationErrors, "fallback_attempts", current.FallbackAttempts,
+			"bytes", current.Bytes, "bytes_per_second", current.BytesPerSecond, "last_connect_ms", current.LastConnectMS)
 	}
 }
 

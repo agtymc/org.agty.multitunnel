@@ -65,6 +65,10 @@ func (session *ClientSession) Register(ctx context.Context, conn *ClientConn, to
 }
 
 func (session *ClientSession) RunLink(parent context.Context, conn net.Conn, id protocol.SessionID) error {
+	return session.RunNamedLink(parent, conn, id, "")
+}
+
+func (session *ClientSession) RunNamedLink(parent context.Context, conn net.Conn, id protocol.SessionID, name string) error {
 	session.mu.Lock()
 	if id == (protocol.SessionID{}) || id != session.id {
 		session.mu.Unlock()
@@ -81,7 +85,7 @@ func (session *ClientSession) RunLink(parent context.Context, conn net.Conn, id 
 	}
 	session.active++
 	session.mu.Unlock()
-	err := engine.RunLink(parent, conn, true)
+	err := engine.RunNamedLink(parent, conn, true, name)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if session.engine == engine {
@@ -101,6 +105,16 @@ func (session *ClientSession) RunLink(parent context.Context, conn net.Conn, id 
 	return err
 }
 
+func (session *ClientSession) Snapshot() mux.Snapshot {
+	session.mu.Lock()
+	engine := session.engine
+	session.mu.Unlock()
+	if engine == nil {
+		return mux.Snapshot{Tunnels: []mux.LinkState{}}
+	}
+	return engine.Snapshot()
+}
+
 func (session *ClientSession) expireLocked() {
 	session.id = protocol.SessionID{}
 	session.active = 0
@@ -117,6 +131,38 @@ func (session *ClientSession) expireLocked() {
 
 // Open waits for a registered session, then requests a stream to target.
 func (session *ClientSession) Open(ctx context.Context, target string) (*mux.Stream, error) {
+	engine, err := session.waitSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return engine.Open(ctx, target)
+}
+
+func (session *ClientSession) OpenDiagnostics(ctx context.Context) (*mux.Stream, error) {
+	engine, err := session.waitSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return engine.OpenDiagnostics(ctx)
+}
+
+func (session *ClientSession) OpenSpeedTest(ctx context.Context) (*mux.Stream, error) {
+	engine, err := session.waitSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return engine.OpenSpeedTest(ctx)
+}
+
+func (session *ClientSession) Probe(ctx context.Context) ([]mux.PingStats, error) {
+	engine, err := session.waitSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return engine.Probe(ctx)
+}
+
+func (session *ClientSession) waitSession(ctx context.Context) (*mux.Session, error) {
 	for {
 		session.mu.Lock()
 		engine := session.engine
@@ -126,7 +172,7 @@ func (session *ClientSession) Open(ctx context.Context, target string) (*mux.Str
 		changed := session.changed
 		session.mu.Unlock()
 		if engine != nil {
-			return engine.Open(ctx, target)
+			return engine, nil
 		}
 		select {
 		case <-changed:

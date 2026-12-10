@@ -6,3 +6,5 @@
 /AGENTS.md
 config.json
 /bin/
+/client/logs/
+/server/logs/

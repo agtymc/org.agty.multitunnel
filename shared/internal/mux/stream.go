@@ -51,6 +51,7 @@ type Stream struct {
 	openReady  bool
 	openStatus OpenStatus
 	inbound    bool
+	background bool
 
 	sentSeq       uint64
 	sentBytes     uint64
@@ -72,11 +73,11 @@ type Stream struct {
 	windowDirty bool
 }
 
-func newStream(session *Session, id uint32, inbound bool) *Stream {
+func newStream(session *Session, id uint32, inbound, background bool) *Stream {
 	ctx, cancel := context.WithCancel(session.ctx)
 	stream := &Stream{
 		session: session, id: id, ctx: ctx, cancel: cancel, opened: make(chan struct{}), work: make(chan struct{}, 1), changed: make(chan struct{}),
-		pending: make(map[uint64]outbound), received: make(map[uint64][]byte), acks: make(map[ackKey]struct{}), inbound: inbound,
+		pending: make(map[uint64]outbound), received: make(map[uint64][]byte), acks: make(map[ackKey]struct{}), inbound: inbound, background: background,
 	}
 	go stream.controls()
 	go stream.retransmit()
@@ -404,7 +405,7 @@ func (s *Stream) transmit(seq uint64, wait bool) error {
 	frame.link, frame.sending = nil, true
 	s.pending[seq] = frame
 	s.mu.Unlock()
-	err := s.session.sendFrame(s.ctx, protocol.Frame{Type: protocol.TypeData, StreamID: s.id, Sequence: seq, Payload: frame.payload}, previous, func(selected *link) bool {
+	assign := func(selected *link) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		data, pending := s.pending[seq]
@@ -416,7 +417,9 @@ func (s *Stream) transmit(seq uint64, wait bool) error {
 		data.attempts++
 		s.pending[seq] = data
 		return true
-	}, wait)
+	}
+	err := s.session.sendFrame(s.ctx, protocol.Frame{Type: protocol.TypeData, StreamID: s.id, Sequence: seq, Payload: frame.payload},
+		sendOptions{avoid: previous, assign: assign, wait: wait, background: s.background})
 	s.mu.Lock()
 	if data, pending := s.pending[seq]; pending {
 		data.sending = false
@@ -506,7 +509,7 @@ func (s *Stream) resend() bool {
 	now := time.Now()
 	var due []uint64
 	for seq, frame := range s.pending {
-		if !frame.sending && !frame.sentAt.IsZero() && now.Sub(frame.sentAt) >= retransmitInterval {
+		if !frame.sending && !frame.sentAt.IsZero() && now.Sub(frame.sentAt) >= s.session.retransmissionDelay(frame.link) {
 			due = append(due, seq)
 		}
 	}
@@ -520,7 +523,7 @@ func (s *Stream) resend() bool {
 		}
 	}
 	if fin {
-		err := s.session.sendFrame(s.ctx, protocol.Frame{Type: protocol.TypeFin, StreamID: s.id, Sequence: finSeq}, nil, nil, false)
+		err := s.session.sendFrame(s.ctx, protocol.Frame{Type: protocol.TypeFin, StreamID: s.id, Sequence: finSeq}, sendOptions{})
 		return err == nil || errors.Is(err, errLinkBusy)
 	}
 	return true

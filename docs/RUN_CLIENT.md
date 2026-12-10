@@ -18,7 +18,7 @@
 flowchart LR
     App["Приложение на локальной машине"] -->|"SOCKS5 :1080 или HTTP :8080"| Client["Клиент MultiTunnel"]
     Client --> Proxy["Внешний SOCKS5-прокси"]
-    Proxy -->|"TCP :9000"| Server["Сервер MultiTunnel на VPS"]
+    Proxy -->|"TCP :9000"| Server["Удаленный сервер MultiTunnel"]
     Server -->|"direct или SOCKS5-выход"| Target["Назначение"]
 ```
 
@@ -34,7 +34,7 @@ flowchart LR
 
 Если сертификат сервера подписан доверенным CA из системного хранилища клиента, опустите `tls.ca_file`. Если `tls.server_name` опущен, клиент сверяет сертификат с именем хоста или IP из `server_address`.
 
-Пример для VPS `203.0.113.10:9000`, внешнего SOCKS5 `proxy.example.com:1080` и сертификата из серверной инструкции. Подставьте свои адреса и укажите тот же `token`, что и на сервере.
+Пример для удаленного сервера `203.0.113.10:9000`, внешнего SOCKS5 `proxy.example.com:1080` и сертификата из серверной инструкции. Подставьте свои адреса и укажите тот же `token`, что и на сервере.
 
 ```json
 {
@@ -69,6 +69,29 @@ cd /home/username/multitunnel-client
 ```
 
 `local proxies listening` показывает адреса локальных прокси. `tunnel registered` означает, что туннель прошёл TLS и сервер принял токен.
+
+Клиент пишет журнал в консоль и в `logs/client.log` рядом с `config.json`. По умолчанию действует уровень `info`, ротация при 20 МиБ и хранение до пяти копий не дольше семи дней. Настройки находятся в блоке `logging`. [Пример конфига](../client/config.example.json)
+
+Строка `local diagnostics listening` показывает путь к Unix-сокету для Desktop. По умолчанию клиент создаёт `multitunnel/client.sock` в `$XDG_RUNTIME_DIR`. Если переменная не задана, используется `multitunnel-<UID>/client.sock` во временном каталоге. Поле `diagnostics.socket` переопределяет путь. Для произвольного пути каталог сокета должен принадлежать пользователю клиента и иметь права `0700`.
+
+```bash
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" http://localhost/v1/state
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" 'http://localhost/v1/logs?level=warn&limit=20'
+```
+
+Для запроса к удаленному серверу добавьте `side=server`. Серверную диагностику нужно включить в [конфиге сервера](RUN_SERVER.md).
+
+```bash
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" 'http://localhost/v1/state?side=server'
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" 'http://localhost/v1/logs?side=server&level=warn&limit=20'
+```
+
+Проверки связи с удаленным сервером доступны через тот же сокет.
+
+```bash
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" -X POST http://localhost/v1/quality/ping
+curl --unix-socket "$XDG_RUNTIME_DIR/multitunnel/client.sock" -X POST 'http://localhost/v1/quality/speed?bytes=524288'
+```
 
 ## Проверка трафика
 

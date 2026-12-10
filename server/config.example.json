@@ -1,9 +1,19 @@
 {
   "listen_address": ":9000",
   "token": "",
+  "logging": {
+    "level": "info",
+    "file": "logs/server.log",
+    "max_size_mib": 20,
+    "max_backups": 5,
+    "max_age_days": 7
+  },
   "tls": {
     "cert_file": ".tls/server.crt",
     "key_file": ".tls/server.key"
+  },
+  "diagnostics": {
+    "enabled": false
   },
   "egress": {
     "mode": "direct",

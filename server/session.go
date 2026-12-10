@@ -30,6 +30,7 @@ type sessionRegistry struct {
 	idle      map[protocol.SessionID]*idleSession
 	retention time.Duration
 	open      mux.Opener
+	service   func(func() mux.Snapshot) mux.Opener
 }
 
 type idleSession struct {
@@ -134,7 +135,11 @@ func (registry *sessionRegistry) Streams(ctx context.Context, id protocol.Sessio
 	defer registry.mu.Unlock()
 	engine := registry.engines[id]
 	if engine == nil {
-		engine = mux.NewSession(ctx, id, registry.open)
+		var openDiagnostics mux.Opener
+		if registry.service != nil {
+			openDiagnostics = registry.service(func() mux.Snapshot { return engine.Snapshot() })
+		}
+		engine = mux.NewSessionWithDiagnostics(ctx, id, registry.open, openDiagnostics)
 		registry.engines[id] = engine
 	}
 	return engine

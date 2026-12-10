@@ -1,8 +1,18 @@
 {
   "server_address": "203.0.113.10:9000",
   "token": "",
+  "logging": {
+    "level": "info",
+    "file": "logs/client.log",
+    "max_size_mib": 20,
+    "max_backups": 5,
+    "max_age_days": 7
+  },
   "tls": {
     "ca_file": ".tls/ca.crt"
+  },
+  "diagnostics": {
+    "socket": ""
   },
   "socks_http_proxy": {
     "address": "127.0.0.1",

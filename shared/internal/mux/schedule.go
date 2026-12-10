@@ -85,6 +85,21 @@ func (l *link) observeRTT(elapsed time.Duration) {
 	}
 }
 
+func (s *Session) retransmissionDelay(l *link) time.Duration {
+	if l == nil {
+		return retransmitInterval
+	}
+	select {
+	case <-l.dead:
+		return 0
+	default:
+	}
+	s.mu.Lock()
+	rtt := l.rtt
+	s.mu.Unlock()
+	return max(retransmitInterval, 4*min(rtt, 3*time.Second))
+}
+
 func (s *Session) releaseData(l *link, size int, elapsed time.Duration) {
 	if l == nil {
 		return

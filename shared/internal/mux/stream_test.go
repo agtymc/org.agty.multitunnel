@@ -16,7 +16,7 @@ func TestReassembleDuplicatesAndEarlyFIN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	session := NewSession(ctx, protocol.SessionID{1}, nil)
-	stream := newStream(session, 1, false)
+	stream := newStream(session, 1, false, false)
 	for _, frame := range []protocol.Frame{
 		{Type: protocol.TypeData, Sequence: 2, Payload: []byte("second")},
 		{Type: protocol.TypeFin, Sequence: 2},
@@ -110,7 +110,7 @@ func (conn *dropFrameConn) Write(data []byte) (int, error) {
 func TestACKDoesNotReturnWindowCredit(t *testing.T) {
 	session := NewSession(context.Background(), protocol.SessionID{1}, nil)
 	defer session.Close()
-	stream := newStream(session, 1, false)
+	stream := newStream(session, 1, false, false)
 	stream.sentBytes, stream.sentSeq = 10, 1
 	stream.pending[1] = outbound{payload: make([]byte, 10)}
 	stream.receive(protocol.Frame{Type: protocol.TypeAck, Sequence: 1})

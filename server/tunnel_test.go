@@ -204,6 +204,11 @@ func startTestServer(t testing.TB) (string, *tls.Config, *sessionRegistry) {
 
 func startLoopbackServer(t testing.TB, opener mux.Opener) (string, *tls.Config, *sessionRegistry) {
 	t.Helper()
+	return startLoopbackServerWithDiagnostics(t, opener, nil)
+}
+
+func startLoopbackServerWithDiagnostics(t testing.TB, opener mux.Opener, service func(func() mux.Snapshot) mux.Opener) (string, *tls.Config, *sessionRegistry) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +237,7 @@ func startLoopbackServer(t testing.TB, opener mux.Opener) (string, *tls.Config, 
 	serverTLS := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}}
 	clientTLS := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: testHost}
 	sessions := newSessionRegistry(testToken, opener)
+	sessions.service = service
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, listener, serverTLS, sessions) }()

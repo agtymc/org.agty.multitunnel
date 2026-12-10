@@ -3,7 +3,6 @@ package mux
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,17 +17,19 @@ const (
 	maxStreams         = 128
 	replayWindow       = 4096
 	maxDestination     = 1024
-	readTimeout        = 35 * time.Second
+	readTimeout        = 60 * time.Second
 	writeTimeout       = 10 * time.Second
 	pingInterval       = 10 * time.Second
+	pongTimeout        = 25 * time.Second
 	retransmitInterval = time.Second
 	RecoveryTimeout    = 30 * time.Second
 )
 
 var (
-	ErrClosed   = errors.New("session closed")
-	ErrReset    = errors.New("stream reset")
-	errLinkBusy = errors.New("no link currently available for retransmission")
+	ErrClosed      = errors.New("session closed")
+	ErrReset       = errors.New("stream reset")
+	errLinkBusy    = errors.New("no link currently available for retransmission")
+	errPongTimeout = errors.New("tunnel heartbeat timed out waiting for PONG")
 )
 
 type OpenStatus byte
@@ -59,38 +60,52 @@ type terminal struct {
 }
 
 type Session struct {
-	id     protocol.SessionID
-	open   Opener
-	ctx    context.Context
-	cancel context.CancelFunc
+	id          protocol.SessionID
+	open        Opener
+	diagnostics Opener
+	ctx         context.Context
+	cancel      context.CancelFunc
 
-	mu       sync.Mutex
-	changed  chan struct{}
-	links    []*link
-	nextLink int
-	streams  map[uint32]*Stream
-	nextID   uint32
-	highest  uint32
-	retired  [replayWindow]terminal
-	replies  chan protocol.Frame
+	mu         sync.Mutex
+	changed    chan struct{}
+	links      []*link
+	nextLink   int
+	foreground int
+	linkID     uint64
+	streams    map[uint32]*Stream
+	nextID     uint32
+	highest    uint32
+	retired    [replayWindow]terminal
+	replies    chan protocol.Frame
 }
 
 type link struct {
 	conn net.Conn
 	gate chan struct{}
-	pong chan uint64
 	dead chan struct{}
 	once sync.Once
+	// Set by the first close and read after that close has completed.
+	failure error
+	pingMu  sync.Mutex
+	pingID  uint64
+	pings   map[uint64]chan time.Time
 	// Scheduling fields are protected by Session.mu.
-	weight   int
-	inFlight int
-	rate     float64
-	rtt      time.Duration
+	weight                   int
+	inFlight                 int
+	rate                     float64
+	rtt                      time.Duration
+	id                       string
+	connectedAt              time.Time
+	sentBytes, receivedBytes uint64
 }
 
 func NewSession(parent context.Context, id protocol.SessionID, open Opener) *Session {
+	return NewSessionWithDiagnostics(parent, id, open, nil)
+}
+
+func NewSessionWithDiagnostics(parent context.Context, id protocol.SessionID, open, diagnostics Opener) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	s := &Session{id: id, open: open, ctx: ctx, cancel: cancel, changed: make(chan struct{}), streams: make(map[uint32]*Stream), replies: make(chan protocol.Frame, 256)}
+	s := &Session{id: id, open: open, diagnostics: diagnostics, ctx: ctx, cancel: cancel, changed: make(chan struct{}), streams: make(map[uint32]*Stream), replies: make(chan protocol.Frame, 256)}
 	go func() {
 		ticker := time.NewTicker(retransmitInterval)
 		defer ticker.Stop()
@@ -118,15 +133,27 @@ func (s *Session) notifyLocked() {
 // RunLink handles a TLS connection already registered with HELLO. The caller
 // retains ownership of the session while individual links can come and go.
 func (s *Session) RunLink(ctx context.Context, conn net.Conn, heartbeat bool) error {
-	l := &link{conn: conn, gate: make(chan struct{}, 1), pong: make(chan uint64, 1), dead: make(chan struct{})}
+	return s.RunNamedLink(ctx, conn, heartbeat, "")
+}
+
+func (s *Session) RunNamedLink(ctx context.Context, conn net.Conn, heartbeat bool, name string) (runErr error) {
+	l := &link{conn: conn, gate: make(chan struct{}, 1), dead: make(chan struct{})}
 	stop := context.AfterFunc(ctx, l.close)
 	stopSession := context.AfterFunc(s.ctx, l.close)
 	s.mu.Lock()
+	s.linkID++
+	if name == "" {
+		name = fmt.Sprint(s.linkID)
+	}
+	l.id, l.connectedAt = name, time.Now().UTC()
 	s.links = append(s.links, l)
 	s.notifyLocked()
 	s.mu.Unlock()
 	defer func() {
 		l.close()
+		if l.failure != nil {
+			runErr = l.failure
+		}
 		stop()
 		stopSession()
 		s.mu.Lock()
@@ -140,7 +167,11 @@ func (s *Session) RunLink(ctx context.Context, conn net.Conn, heartbeat bool) er
 		s.mu.Unlock()
 	}()
 	if heartbeat {
-		go s.heartbeat(l)
+		go func() {
+			if err := s.heartbeat(l, pingInterval, pongTimeout); err != nil {
+				l.fail(err)
+			}
+		}()
 	}
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
@@ -160,14 +191,16 @@ func (s *Session) RunLink(ctx context.Context, conn net.Conn, heartbeat bool) er
 				return err
 			}
 		case protocol.TypePong:
-			select {
-			case l.pong <- binary.BigEndian.Uint64(frame.Payload):
-			default:
-			}
+			l.receivedPong(frame.Payload)
 		case protocol.TypeOpenStream, protocol.TypeOpenStreamAck, protocol.TypeData, protocol.TypeAck,
 			protocol.TypeWindowUpdate, protocol.TypeFin, protocol.TypeReset, protocol.TypeCloseStream:
 			if frame.StreamID == 0 {
 				return errors.New("stream frame has zero ID")
+			}
+			if frame.Type == protocol.TypeData {
+				s.mu.Lock()
+				l.receivedBytes += uint64(len(frame.Payload))
+				s.mu.Unlock()
 			}
 			s.dispatch(frame)
 		default:
@@ -177,68 +210,72 @@ func (s *Session) RunLink(ctx context.Context, conn net.Conn, heartbeat bool) er
 }
 
 func (l *link) close() {
+	l.fail(nil)
+}
+
+func (l *link) fail(cause error) {
 	l.once.Do(func() {
+		l.failure = cause
 		close(l.dead)
 		_ = l.conn.SetDeadline(time.Now())
 		_ = l.conn.Close()
 	})
 }
 
-func (s *Session) heartbeat(l *link) {
-	ticker := time.NewTicker(pingInterval)
-	defer ticker.Stop()
-	for id := uint64(1); ; id++ {
-		payload := binary.BigEndian.AppendUint64(nil, id)
-		started := time.Now()
-		if err := s.writeOn(l, protocol.Frame{Type: protocol.TypePing, SessionID: s.id, Payload: payload}); err != nil {
-			l.close()
-			return
+func (s *Session) heartbeat(l *link, interval, responseTimeout time.Duration) error {
+	for {
+		elapsed, err := s.ping(s.ctx, l, responseTimeout)
+		if err != nil {
+			return err
 		}
+		s.mu.Lock()
+		l.observeRTT(elapsed)
+		s.mu.Unlock()
+		next := time.NewTimer(interval)
 		select {
-		case answer := <-l.pong:
-			if answer != id {
-				l.close()
-				return
-			}
-			s.mu.Lock()
-			l.observeRTT(time.Since(started))
-			s.mu.Unlock()
-		case <-ticker.C:
-			l.close()
-			return
+		case <-next.C:
 		case <-l.dead:
-			return
-		}
-		select {
-		case <-ticker.C:
-		case <-l.dead:
-			return
+			next.Stop()
+			return nil
 		}
 	}
 }
 
 func (s *Session) writeOn(l *link, frame protocol.Frame) error {
+	_, err := s.timedWriteOn(s.ctx, l, frame)
+	return err
+}
+
+func (s *Session) timedWriteOn(ctx context.Context, l *link, frame protocol.Frame) (time.Time, error) {
 	timeout := time.NewTimer(writeTimeout)
 	defer timeout.Stop()
 	select {
 	case l.gate <- struct{}{}:
-		return s.write(l, frame, time.Now().Add(writeTimeout))
+		started := time.Now()
+		return started, s.write(l, frame, started.Add(writeTimeout))
+	case <-ctx.Done():
+		return time.Time{}, ctx.Err()
 	case <-l.dead:
-		return net.ErrClosed
+		return time.Time{}, net.ErrClosed
 	case <-timeout.C:
-		return context.DeadlineExceeded
+		return time.Time{}, context.DeadlineExceeded
 	}
 }
 
 func (s *Session) write(l *link, frame protocol.Frame, deadline time.Time) error {
 	defer s.releaseGate(l)
 	if err := l.conn.SetWriteDeadline(deadline); err != nil {
-		l.close()
+		l.fail(fmt.Errorf("set tunnel write deadline: %w", err))
 		return err
 	}
 	if err := protocol.WriteFrame(l.conn, frame); err != nil {
-		l.close()
+		l.fail(err)
 		return err
+	}
+	if frame.Type == protocol.TypeData {
+		s.mu.Lock()
+		l.sentBytes += uint64(len(frame.Payload))
+		s.mu.Unlock()
 	}
 	return nil
 }
@@ -251,11 +288,29 @@ func (s *Session) releaseGate(l *link) {
 }
 
 func (s *Session) send(ctx context.Context, frame protocol.Frame) error {
-	return s.sendFrame(ctx, frame, nil, nil, true)
+	return s.sendFrame(ctx, frame, sendOptions{wait: true})
 }
 
-func (s *Session) sendFrame(ctx context.Context, frame protocol.Frame, avoid *link, assign func(*link) bool, wait bool) error {
+type sendOptions struct {
+	avoid      *link
+	assign     func(*link) bool
+	wait       bool
+	background bool
+}
+
+func (s *Session) sendFrame(ctx context.Context, frame protocol.Frame, options sendOptions) error {
 	frame.SessionID = s.id
+	if options.assign != nil && !options.background {
+		s.mu.Lock()
+		s.foreground++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.foreground--
+			s.notifyLocked()
+			s.mu.Unlock()
+		}()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -265,18 +320,18 @@ func (s *Session) sendFrame(ctx context.Context, frame protocol.Frame, avoid *li
 		}
 		s.mu.Lock()
 		var selected *link
-		if assign == nil {
+		if options.assign == nil {
 			selected = s.selectControlLinkLocked()
-		} else {
-			selected = s.selectDataLinkLocked(len(frame.Payload), avoid)
-			if selected == nil && avoid != nil {
+		} else if !options.background || s.foreground == 0 {
+			selected = s.selectDataLinkLocked(len(frame.Payload), options.avoid)
+			if selected == nil && options.avoid != nil {
 				selected = s.selectDataLinkLocked(len(frame.Payload), nil)
 			}
 		}
 		changed := s.changed
 		s.mu.Unlock()
 		if selected != nil {
-			if assign != nil && !assign(selected) {
+			if options.assign != nil && !options.assign(selected) {
 				s.releaseData(selected, len(frame.Payload), 0)
 				s.releaseGate(selected)
 				return nil
@@ -288,10 +343,10 @@ func (s *Session) sendFrame(ctx context.Context, frame protocol.Frame, avoid *li
 			if err := s.write(selected, frame, deadline); err == nil {
 				return nil
 			}
-			avoid = selected
+			options.avoid = selected
 			continue
 		}
-		if !wait {
+		if !options.wait {
 			return errLinkBusy
 		}
 		select {
@@ -316,16 +371,40 @@ func (s *Session) Open(ctx context.Context, target string) (*Stream, error) {
 	if len(target) == 0 || len(target) > maxDestination {
 		return nil, &OpenError{Status: OpenBadAddress}
 	}
+	return s.openStream(ctx, 0, target)
+}
+
+const diagnosticsFlag = 1
+const diagnosticSpeedFlag = diagnosticsFlag | 2
+const diagnosticsTarget = "diagnostics"
+
+// OpenDiagnostics opens the authenticated in-session endpoint at the peer.
+func (s *Session) OpenDiagnostics(ctx context.Context) (*Stream, error) {
+	return s.openStream(ctx, diagnosticsFlag, diagnosticsTarget)
+}
+
+func (s *Session) OpenSpeedTest(ctx context.Context) (*Stream, error) {
+	return s.openStream(ctx, diagnosticSpeedFlag, diagnosticsTarget)
+}
+
+type diagnosticSpeedKey struct{}
+
+func IsSpeedTest(ctx context.Context) bool {
+	value, _ := ctx.Value(diagnosticSpeedKey{}).(bool)
+	return value
+}
+
+func (s *Session) openStream(ctx context.Context, flags uint16, target string) (*Stream, error) {
 	s.mu.Lock()
 	if len(s.streams) >= maxStreams || s.nextID == ^uint32(0) {
 		s.mu.Unlock()
 		return nil, errors.New("stream capacity exhausted")
 	}
 	s.nextID++
-	stream := newStream(s, s.nextID, false)
+	stream := newStream(s, s.nextID, false, flags == diagnosticSpeedFlag)
 	s.streams[stream.id] = stream
 	s.mu.Unlock()
-	frame := protocol.Frame{Type: protocol.TypeOpenStream, StreamID: stream.id, Payload: []byte(target)}
+	frame := protocol.Frame{Type: protocol.TypeOpenStream, Flags: flags, StreamID: stream.id, Payload: []byte(target)}
 	ticker := time.NewTicker(retransmitInterval)
 	defer ticker.Stop()
 	for {
@@ -385,7 +464,16 @@ func (s *Session) dispatch(frame protocol.Frame) {
 		s.queueReply(retired.frame)
 		return
 	}
-	if s.open == nil || frame.Flags != 0 || frame.Sequence != 0 || len(frame.Payload) == 0 || len(frame.Payload) > maxDestination ||
+	var opener Opener
+	switch frame.Flags {
+	case 0:
+		opener = s.open
+	case diagnosticsFlag, diagnosticSpeedFlag:
+		if string(frame.Payload) == diagnosticsTarget {
+			opener = s.diagnostics
+		}
+	}
+	if opener == nil || frame.Sequence != 0 || len(frame.Payload) == 0 || len(frame.Payload) > maxDestination ||
 		len(s.streams) >= maxStreams || (s.highest >= replayWindow && frame.StreamID <= s.highest-replayWindow) {
 		reply := protocol.Frame{Type: protocol.TypeOpenStreamAck, StreamID: frame.StreamID, Payload: []byte{byte(OpenFailed)}}
 		if retired.id < frame.StreamID {
@@ -396,10 +484,10 @@ func (s *Session) dispatch(frame protocol.Frame) {
 		return
 	}
 	s.highest = max(s.highest, frame.StreamID)
-	stream = newStream(s, frame.StreamID, true)
+	stream = newStream(s, frame.StreamID, true, frame.Flags == diagnosticSpeedFlag)
 	s.streams[stream.id] = stream
 	s.mu.Unlock()
-	go s.accept(stream, string(frame.Payload))
+	go s.accept(stream, opener, string(frame.Payload))
 }
 
 func (s *Session) queueReply(frame protocol.Frame) {
@@ -409,8 +497,12 @@ func (s *Session) queueReply(frame protocol.Frame) {
 	}
 }
 
-func (s *Session) accept(stream *Stream, target string) {
-	conn, err := s.open(stream.ctx, target)
+func (s *Session) accept(stream *Stream, opener Opener, target string) {
+	ctx := stream.ctx
+	if stream.background {
+		ctx = context.WithValue(ctx, diagnosticSpeedKey{}, true)
+	}
+	conn, err := opener(ctx, target)
 	status := OpenOK
 	if err != nil {
 		status = OpenFailed

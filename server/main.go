@@ -17,15 +17,20 @@ import (
 	"strings"
 	"syscall"
 
+	"org.agty.multitunnel/internal/logging"
 	"org.agty.multitunnel/internal/protocol"
 	"org.agty.multitunnel/internal/tunnel"
 )
 
 type config struct {
-	ListenAddress string       `json:"listen_address"`
-	Token         string       `json:"token"`
-	Egress        egressConfig `json:"egress"`
-	TLS           struct {
+	ListenAddress string         `json:"listen_address"`
+	Token         string         `json:"token"`
+	Egress        egressConfig   `json:"egress"`
+	Logging       logging.Config `json:"logging"`
+	Diagnostics   struct {
+		Enabled bool `json:"enabled"`
+	} `json:"diagnostics"`
+	TLS struct {
 		CertFile string `json:"cert_file"`
 		KeyFile  string `json:"key_file"`
 	} `json:"tls"`
@@ -54,21 +59,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("server: configuration %q: %v", *path, err)
 	}
+	base := filepath.Dir(*path)
+	settings, err := cfg.Logging.Resolve(base, "server")
+	if err != nil {
+		log.Fatalf("server: configuration %q: %v", *path, err)
+	}
 	if *checkOnly {
 		fmt.Printf("server: configuration %q loaded\n", *path)
 		return
 	}
+	os.Exit(logging.Run(settings, func() error { return runConfiguredServer(cfg, base, egress, settings.Path) }))
+}
+
+func runConfiguredServer(cfg config, base string, egress *egressPool, logPath string) error {
 	if cfg.Token == "" || cfg.TLS.CertFile == "" || cfg.TLS.KeyFile == "" {
-		log.Fatal("server: token, tls.cert_file and tls.key_file are required to start the listener")
+		return fmt.Errorf("token, tls.cert_file and tls.key_file are required to start the listener")
 	}
-	base := filepath.Dir(*path)
 	certificate, err := tls.LoadX509KeyPair(configPath(base, cfg.TLS.CertFile), configPath(base, cfg.TLS.KeyFile))
 	if err != nil {
-		log.Fatalf("server: configure TLS: %v", err)
+		return fmt.Errorf("configure TLS: %w", err)
 	}
 	listener, err := net.Listen("tcp", cfg.ListenAddress)
 	if err != nil {
-		log.Fatalf("server: %v", err)
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -77,11 +90,12 @@ func main() {
 	go egress.report(ctx)
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}
 	sessions := newSessionRegistry(cfg.Token, egress.openStream)
-	err = serve(ctx, listener, tlsConfig, sessions)
-	sessions.Close()
-	if err != nil {
-		log.Fatalf("server: %v", err)
+	if cfg.Diagnostics.Enabled {
+		sessions.service = newServerDiagnostics(egress, logPath)
+		slog.Info("in-session server diagnostics enabled")
 	}
+	defer sessions.Close()
+	return serve(ctx, listener, tlsConfig, sessions)
 }
 
 func loadConfig(path string) (config, error) {

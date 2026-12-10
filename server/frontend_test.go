@@ -38,6 +38,12 @@ func TestLocalSOCKSAndHTTPProxies(t *testing.T) {
 	cfg := frontend.Config{Address: "127.0.0.1", Login: "user", Password: "test:password"}
 	listeners := startProxyNetwork(t, ctx, 3, cfg, opener)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 1 {
+			if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
 		if r.Header.Get("Proxy-Authorization") != "" {
 			t.Error("proxy credentials reached the destination")
 		}
