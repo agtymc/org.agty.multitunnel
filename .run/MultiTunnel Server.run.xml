@@ -1,0 +1,10 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="MultiTunnel Server" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="org.agty.multitunnel" />
+    <working_directory value="$PROJECT_DIR$/server" />
+    <parameters value="-config config.json" />
+    <kind value="DIRECTORY" />
+    <directory value="$PROJECT_DIR$/server" />
+    <method v="2" />
+  </configuration>
+</component>

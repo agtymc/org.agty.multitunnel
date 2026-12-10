@@ -1,0 +1,6 @@
+/!files
+.*
+!/.gitignore
+!/.run
+/docs/PLAN.md
+/AGENTS.md
