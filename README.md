@@ -4,7 +4,7 @@ MultiTunnel передаёт TCP-трафик приложений через о
 
 ```mermaid
 flowchart TD
-    app["Приложение"] -->|"Локальный SOCKS5 или HTTP"| client["Клиент MultiTunnel"]
+    app["Приложение"] --> client["Клиент MultiTunnel<br/>Локальный SOCKS5 или HTTP"]
     client --> t1["Туннель 1"]
     client --> t2["Туннель 2"]
     client --> t3["Туннель 3"]
@@ -15,7 +15,10 @@ flowchart TD
     t3 --> server
     t4 --> server
     t5 --> server
-    server -->|"Прямое соединение, SOCKS5 или HTTP CONNECT"| destination["Назначение"]
+    server --> direct["Прямое соединение"]
+    server --> proxy["Выходной прокси<br/>SOCKS5 или HTTP CONNECT"]
+    direct --> destination["Назначение"]
+    proxy --> destination
 ```
 
 - **Клиент** предоставляет локальные SOCKS5 и HTTP-прокси. При нескольких туннелях части одного TCP-потока могут передаваться параллельно. Когда соединения с сервером недоступны, клиент не перенаправляет трафик приложений в обход сервера.
