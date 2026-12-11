@@ -27,7 +27,7 @@ func runClient(parent context.Context, cfg config, tlsConfig *tls.Config, dialer
 		cancel()
 	}()
 	var workers sync.WaitGroup
-	for i, proxy := range cfg.Tunnels {
+	for i := range cfg.tunnelCount() {
 		workers.Add(1)
 		go func(index int, proxy tunnelConfig) {
 			defer workers.Done()
@@ -52,7 +52,7 @@ func runClient(parent context.Context, cfg config, tlsConfig *tls.Config, dialer
 				case <-timer.C:
 				}
 			}
-		}(i+1, proxy)
+		}(i+1, cfg.tunnelAt(i))
 	}
 	workers.Wait()
 	cancel()

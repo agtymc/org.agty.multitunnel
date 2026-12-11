@@ -27,6 +27,7 @@ type config struct {
 	ServerAddress  string          `json:"server_address"`
 	SOCKSHTTPProxy frontend.Config `json:"socks_http_proxy"`
 	Tunnels        []tunnelConfig  `json:"tunnels"`
+	DirectTunnels  int             `json:"direct_tunnels"`
 	Token          string          `json:"token"`
 	Logging        logging.Config  `json:"logging"`
 	Diagnostics    struct {
@@ -60,7 +61,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("client: configuration %q: %v", *path, err)
 	}
-	fmt.Printf("client: configuration %q loaded (%d tunnels configured)\n", *path, len(cfg.Tunnels))
+	fmt.Printf("client: configuration %q loaded (%d tunnels configured)\n", *path, cfg.tunnelCount())
 	if *checkOnly {
 		return
 	}
@@ -102,8 +103,17 @@ func loadConfig(path string) (config, error) {
 		return config{}, err
 	}
 	var cfg config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	wire := struct {
+		*config
+		DirectTunnels json.RawMessage `json:"direct_tunnels"`
+	}{config: &cfg}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return config{}, err
+	}
+	if cfg.Tunnels == nil && wire.DirectTunnels != nil {
+		if err := json.Unmarshal(wire.DirectTunnels, &cfg.DirectTunnels); err != nil {
+			return config{}, fmt.Errorf("direct_tunnels: %w", err)
+		}
 	}
 	if err := cfg.validate(); err != nil {
 		return config{}, err
@@ -130,6 +140,12 @@ func (cfg config) validate() error {
 	}
 	if proxy.Password != "" && (len(proxy.Login) > 255 || len(proxy.Password) > 255 || strings.Contains(proxy.Login, ":")) {
 		return fmt.Errorf("socks_http_proxy credentials must fit SOCKS5 and HTTP Basic authentication")
+	}
+	if cfg.Tunnels == nil {
+		if cfg.DirectTunnels <= 0 {
+			return fmt.Errorf("direct_tunnels must be a positive integer when tunnels is null or omitted")
+		}
+		return nil
 	}
 	if len(cfg.Tunnels) == 0 {
 		return fmt.Errorf("tunnels must contain at least one proxy")

@@ -17,10 +17,11 @@ type clientState struct {
 }
 
 func newClientState(cfg config) *clientState {
-	state := &clientState{system: diagnostics.NewSampler(), tunnels: make([]diagnostics.TunnelState, len(cfg.Tunnels)), seen: make([]bool, len(cfg.Tunnels))}
+	count := cfg.tunnelCount()
+	state := &clientState{system: diagnostics.NewSampler(), tunnels: make([]diagnostics.TunnelState, count), seen: make([]bool, count)}
 	now := time.Now().UTC()
-	for i, proxy := range cfg.Tunnels {
-		state.tunnels[i] = diagnostics.TunnelState{Index: i + 1, Type: string(proxy.Type), State: "waiting", Since: now}
+	for i := range state.tunnels {
+		state.tunnels[i] = diagnostics.TunnelState{Index: i + 1, Type: string(cfg.tunnelAt(i).Type), State: "waiting", Since: now}
 	}
 	return state
 }

@@ -21,6 +21,7 @@
     "login": "",
     "password": ""
   },
+  "direct_tunnels": null,
   "tunnels": [
     {
       "type": "socks5",
