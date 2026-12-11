@@ -193,7 +193,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 				return written, s.failure()
 			}
 		}
-		n := min(len(p), protocol.DefaultDataSize, int(available))
+		// Fold an already available tail of up to 4 KiB into this DATA frame.
+		// Never wait for another Write or EOF to fill it.
+		n := min(len(p), int(available))
+		if n > protocol.DefaultDataSize+4*1024 {
+			n = protocol.DefaultDataSize
+		}
 		s.sentSeq++
 		s.sentBytes += uint64(n)
 		seq := s.sentSeq
@@ -492,7 +497,7 @@ func (s *Stream) retransmit() {
 			return
 		case <-ticker.C:
 			s.mu.Lock()
-			if s.readSeq != 0 {
+			if s.shouldRepeatWindowLocked() {
 				s.windowDirty = true
 				s.scheduleLocked()
 			}
@@ -502,6 +507,15 @@ func (s *Stream) retransmit() {
 			}
 		}
 	}
+}
+
+// A sender below both initial limits can always send more DATA, even if every
+// WINDOW_UPDATE was lost. Each subsequent read still sends fresh credit.
+// FIN means the peer has already sent all its DATA in this direction.
+func (s *Stream) shouldRepeatWindowLocked() bool {
+	receivedBytes := s.readBytes + uint64(s.queuedBytes)
+	receivedFrames := s.readSeq + uint64(len(s.received))
+	return !s.gotFin && s.readSeq != 0 && (receivedBytes >= streamWindow || receivedFrames >= streamFrames)
 }
 
 func (s *Stream) resend() bool {

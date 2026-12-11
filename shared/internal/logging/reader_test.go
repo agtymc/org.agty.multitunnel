@@ -1,9 +1,11 @@
 package logging
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -29,7 +31,7 @@ func TestCursorFollowsRotatedAndNewLog(t *testing.T) {
 	}
 	logger.Info("first", "token", "excluded")
 	first := read(Query{Limit: 1})
-	if len(first.Entries) != 1 || first.Entries[0].Message != "first" || first.Cursor == "" {
+	if len(first.Entries) != 1 || first.Entries[0].Message != "first" || first.Cursor == "" || !first.AtTail {
 		t.Fatalf("first page: %+v", first)
 	}
 	logger.Warn("second after rotation")
@@ -57,7 +59,7 @@ func TestCursorDoesNotConsumeAnIncompleteLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := ReadPage(context.Background(), settings.Path, Query{})
-	if err != nil || len(first.Entries) != 0 {
+	if err != nil || len(first.Entries) != 0 || !first.AtTail {
 		t.Fatalf("partial line returned: %+v, %v", first, err)
 	}
 	file, err := os.OpenFile(settings.Path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -72,5 +74,32 @@ func TestCursorDoesNotConsumeAnIncompleteLine(t *testing.T) {
 	second, err := ReadPage(context.Background(), settings.Path, Query{Cursor: first.Cursor})
 	if err != nil || len(second.Entries) != 1 || second.Entries[0].Message != "partial" {
 		t.Fatalf("completed line skipped: %+v, %v", second, err)
+	}
+}
+
+func TestEmptyPageBeforeMatchingRecordIsNotTail(t *testing.T) {
+	settings, err := (Config{}).Resolve(t.TempDir(), "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first scan exhausts its byte budget on filtered entries.
+	old := []byte("{\"time\":\"2020-01-01T00:00:00Z\",\"level\":\"INFO\"}\n")
+	data := bytes.Repeat(old, scanLimit/len(old)+2)
+	data = append(data, []byte("{\"time\":\"2025-01-01T00:00:00Z\",\"level\":\"WARN\",\"msg\":\"found\"}\n")...)
+	if err := os.MkdirAll(filepath.Dir(settings.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q := Query{Since: time.Unix(1, 0), Level: "warn", Limit: 1}
+	first, err := ReadPage(context.Background(), settings.Path, q)
+	if err != nil || first.AtTail || first.Cursor == "" || len(first.Entries) != 0 {
+		t.Fatalf("intermediate page: %+v, %v", first, err)
+	}
+	q.Cursor = first.Cursor
+	last, err := ReadPage(context.Background(), settings.Path, q)
+	if err != nil || !last.AtTail || len(last.Entries) != 1 || last.Entries[0].Message != "found" {
+		t.Fatalf("last page: %+v, %v", last, err)
 	}
 }

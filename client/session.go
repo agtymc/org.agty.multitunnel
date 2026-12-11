@@ -18,11 +18,7 @@ const (
 	retryDelay     = 3 * time.Second
 )
 
-func runClient(parent context.Context, cfg config, tlsConfig *tls.Config, dialer tunnelDialer, state *clientState) error {
-	listeners, err := frontend.Listen(cfg.SOCKSHTTPProxy)
-	if err != nil {
-		return err
-	}
+func runClient(parent context.Context, cfg config, tlsConfig *tls.Config, dialer tunnelDialer, state *clientState, listeners frontend.Listeners) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	localDone := make(chan error, 1)

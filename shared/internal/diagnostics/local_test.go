@@ -76,3 +76,23 @@ func TestLocalSocketPermissionsAndEndpoints(t *testing.T) {
 		t.Fatalf("socket retained after shutdown: %v", err)
 	}
 }
+
+func TestDiagnosticsPeerUID(t *testing.T) {
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "peer.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	conn, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	uid := uint32(os.Geteuid())
+	if err := verifyPeerUID(conn, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPeerUID(conn, uid+1); err == nil {
+		t.Fatal("accepted a peer with a different UID")
+	}
+}

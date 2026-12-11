@@ -89,7 +89,11 @@ func runConfiguredClient(cfg config, base, logPath string) error {
 		defer api.Close()
 		slog.Info("local diagnostics listening", "socket", path)
 	}
-	return runClient(ctx, cfg, tlsConfig, configuredDialer{}, state)
+	listeners, err := frontend.Listen(cfg.SOCKSHTTPProxy)
+	if err != nil {
+		return err
+	}
+	return runClient(ctx, cfg, tlsConfig, configuredDialer{}, state, listeners)
 }
 
 func loadConfig(path string) (config, error) {

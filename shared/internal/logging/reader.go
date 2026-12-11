@@ -49,6 +49,7 @@ type Page struct {
 	Entries []Entry `json:"entries"`
 	Cursor  string  `json:"cursor,omitempty"`
 	Gap     bool    `json:"gap,omitempty"`
+	AtTail  bool    `json:"at_tail,omitempty"`
 }
 
 type logPosition struct {
@@ -174,12 +175,17 @@ func ReadPage(ctx context.Context, path string, query Query) (Page, error) {
 			}
 			if err == nil {
 				page.Cursor = pos.encode()
+				if i+1 == len(segments) {
+					// A partial final line also counts as the tail for this poll.
+					page.AtTail = pos.offset >= segment.size || (budget > 0 && len(page.Entries) < query.Limit)
+				}
 			}
 			if budget <= 0 || len(page.Entries) >= query.Limit || i+1 == len(segments) {
 				return page, nil
 			}
 		}
 		if len(segments) == 0 {
+			page.AtTail = true
 			return page, nil
 		}
 	}

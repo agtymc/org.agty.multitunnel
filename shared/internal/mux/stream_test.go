@@ -124,3 +124,60 @@ func TestACKDoesNotReturnWindowCredit(t *testing.T) {
 		t.Fatalf("repeated window update gave %d credits, want 10", stream.creditedBytes)
 	}
 }
+
+func TestWriteFoldsOnlyAnAvailableSmallTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	session := NewSession(ctx, protocol.SessionID{1}, nil)
+	sender, receiver := net.Pipe()
+	defer receiver.Close()
+	deadline, _ := ctx.Deadline()
+	_ = receiver.SetReadDeadline(deadline)
+	go func() { _ = session.RunLink(ctx, sender, false) }()
+	stream := newStream(session, 1, false, false)
+	for _, tc := range []struct {
+		write  int
+		frames []int
+	}{
+		{1, []int{1}},
+		{20 * 1024, []int{20 * 1024}},
+		{32 * 1024, []int{16 * 1024, 16 * 1024}},
+		{36 * 1024, []int{16 * 1024, 20 * 1024}},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := stream.Write(make([]byte, tc.write))
+			done <- err
+		}()
+		for _, size := range tc.frames {
+			f, err := protocol.ReadFrame(receiver)
+			if err != nil || f.Type != protocol.TypeData || len(f.Payload) != size {
+				t.Fatalf("Write(%d): got %d bytes in frame type %d, want %d DATA bytes, err %v", tc.write, len(f.Payload), f.Type, size, err)
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRepeatCreditWhenPeerCanExhaustInitialWindow(t *testing.T) {
+	s := Stream{readSeq: 1, readBytes: 100}
+	if s.shouldRepeatWindowLocked() {
+		t.Fatal("idle short streams still repeat window credit")
+	}
+	s.queuedBytes = streamWindow - 100
+	if !s.shouldRepeatWindowLocked() {
+		t.Fatal("lost credit can block a full byte window")
+	}
+	s.queuedBytes = 0
+	s.readSeq = streamFrames - 1
+	s.received = map[uint64][]byte{streamFrames: {1}}
+	if !s.shouldRepeatWindowLocked() {
+		t.Fatal("lost credit can block a full frame window")
+	}
+	s.gotFin = true
+	if s.shouldRepeatWindowLocked() {
+		t.Fatal("peer has already sent its final frame")
+	}
+}

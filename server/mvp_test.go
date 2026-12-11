@@ -240,3 +240,41 @@ func transferTestFile(ctx context.Context, client *http.Client, target string, u
 	}
 	return nil
 }
+
+// BenchmarkConcurrentTransfers checks both digests for every application request.
+// All requests in a batch share the same four tunnels.
+func BenchmarkConcurrentTransfers(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	for _, streams := range []int{1, 16, 64} {
+		b.Run(fmt.Sprintf("streams-%d", streams), func(b *testing.B) {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			up := newTestFile(b, 20*1024, 17)
+			down := newTestFile(b, 20*1024, 41)
+			destination := startFileDestination(b, up, down, nil)
+			cfg := frontend.Config{Address: "127.0.0.1"}
+			listeners := startShapedProxyNetwork(b, ctx, mvpDelays(4), cfg, testEgressPool(b, egressConfig{}).openStream, nil)
+			transport := httpFrontendTransport(listeners, cfg, destination.Client().Transport.(*http.Transport).TLSClientConfig.Clone())
+			transport.DisableKeepAlives = true
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			b.SetBytes(int64(streams) * (up.size + down.size))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var workers sync.WaitGroup
+				for range streams {
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						if err := transferTestFile(ctx, client, destination.URL, up, down); err != nil {
+							b.Error(err)
+						}
+					}()
+				}
+				workers.Wait()
+			}
+		})
+	}
+}
