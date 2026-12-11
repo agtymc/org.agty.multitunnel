@@ -15,11 +15,19 @@ flowchart TD
     t3 --> server
     t4 --> server
     t5 --> server
-    server --> direct["Прямое соединение"]
-    server --> proxy["Выходной прокси<br/>SOCKS5 или HTTP CONNECT"]
+    server --> route{"Один выход на соединение"}
+    route --> direct["Прямое соединение"]
+    route --> proxy["Выходной прокси<br/>SOCKS5 или HTTP CONNECT"]
     direct --> destination["Назначение"]
     proxy --> destination
+
+    classDef clientNode fill:#DBEAFE,stroke:#2563EB,color:#172554
+    classDef serverNode fill:#DCFCE7,stroke:#15803D,color:#052E16
+    class client clientNode
+    class server serverNode
 ```
+
+В режиме `proxy` сервер может перейти на прямое соединение, если все выходные прокси отказали и включён `allow_direct_fallback`.
 
 - **Клиент** предоставляет локальные SOCKS5 и HTTP-прокси. При нескольких туннелях части одного TCP-потока могут передаваться параллельно. Когда соединения с сервером недоступны, клиент не перенаправляет трафик приложений в обход сервера.
 - **Сервер** принимает туннели с проверкой токена внутри TLS. Он поддерживает прямой выход и смешанный пул SOCKS5 и HTTP CONNECT. Входящие соединения можно фильтровать по стране, IP и подсети до TLS, а исходящие — по домену, стране, IP и подсети.
