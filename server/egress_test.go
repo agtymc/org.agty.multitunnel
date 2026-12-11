@@ -24,6 +24,9 @@ func TestEgressConfiguration(t *testing.T) {
 		`{"mode":"invalid"}`,
 		`{"selection":"invalid"}`,
 		`{"mode":"socks5"}`,
+		`{"mode":"proxy","proxies":[{"id":"a","address":"localhost:1080"}]}`,
+		`{"mode":"proxy","proxies":[{"id":"a","type":"https","address":"localhost:1080"}]}`,
+		`{"mode":"proxy","proxies":[{"id":"a","type":"http","address":"localhost:8080","login":"bad:login","password":"redact-me"}]}`,
 		`{"proxies":[{"address":"localhost:1080"}]}`,
 		`{"proxies":[{"id":"a","address":"localhost:1080"},{"id":"a","address":"localhost:1081"}]}`,
 		`{"proxies":[{"id":"a","address":"localhost"}]}`,
@@ -170,23 +173,35 @@ func TestEgressFallbackPolicyAndBudget(t *testing.T) {
 	}
 }
 
-func TestEgressSOCKS5Connect(t *testing.T) {
+func TestEgressMixedProxyConnect(t *testing.T) {
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
 	_ = listener.SetDeadline(time.Now().Add(5 * time.Second))
+	var exits []egressProxy
+	for _, protocol := range []string{tunnel.SOCKS5, tunnel.HTTP} {
+		for _, auth := range []bool{false, true} {
+			proxy := startTestProxy(t, listener.Addr().String(), protocol, auth)
+			exits = append(exits, egressProxy{ID: fmt.Sprintf("%s-%t", protocol, auth), Type: protocol,
+				Address: proxy.Address, Login: proxy.Login, Password: proxy.Password})
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
-		for i := 0; i < 2; i++ {
+		for range exits {
 			peer, err := listener.Accept()
 			if err != nil {
 				done <- err
 				return
 			}
 			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
-			_, err = io.CopyN(peer, peer, 4)
+			// A reply is sent only after the client half-closes its write side.
+			request, err := io.ReadAll(peer)
+			if err == nil {
+				_, err = peer.Write(request)
+			}
 			_ = peer.Close()
 			if err != nil {
 				done <- err
@@ -196,19 +211,20 @@ func TestEgressSOCKS5Connect(t *testing.T) {
 		done <- nil
 	}()
 	strict := false
-	for i, auth := range []bool{false, true} {
-		proxy := startTestProxy(t, listener.Addr().String(), tunnel.SOCKS5, auth)
-		exit := egressProxy{ID: fmt.Sprintf("exit-%d", i), Address: proxy.Address, Login: proxy.Login, Password: proxy.Password}
-		pool := testEgressPool(t, egressConfig{Mode: egressSOCKS5, Proxies: []egressProxy{exit}, AllowDirectFallback: &strict})
+	pool := testEgressPool(t, egressConfig{Mode: egressViaProxy, Selection: selectAnyAvailable, Proxies: exits, AllowDirectFallback: &strict})
+	for _, exit := range exits {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		conn, err := pool.Open(ctx, testTarget)
 		cancel()
 		if err != nil || conn.ProxyID != exit.ID {
-			t.Fatalf("SOCKS5 auth=%t: proxy=%q error=%v", auth, conn.ProxyID, err)
+			t.Fatalf("expected proxy %q, got %q with error %v", exit.ID, conn.ProxyID, err)
 		}
 		defer conn.Conn.Close()
 		_ = conn.Conn.SetDeadline(time.Now().Add(3 * time.Second))
 		if _, err := io.WriteString(conn.Conn, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
 			t.Fatal(err)
 		}
 		var echo [4]byte

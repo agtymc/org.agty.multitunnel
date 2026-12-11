@@ -29,14 +29,13 @@ func TestLocalSOCKSAndHTTPProxies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := testEgressPool(t, egressConfig{})
-	opener := func(ctx context.Context, target string) (net.Conn, error) {
-		if target == "restricted.test:80" {
-			return nil, &mux.OpenError{Status: mux.OpenForbidden}
-		}
-		return pool.openStream(ctx, target)
+	var err error
+	pool.policy, err = newDestinationPolicy(outboundConfig{Domains: []string{"restricted.test"}}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	cfg := frontend.Config{Address: "127.0.0.1", Login: "user", Password: "test:password"}
-	listeners := startProxyNetwork(t, ctx, 3, cfg, opener)
+	listeners := startProxyNetwork(t, ctx, 3, cfg, pool.openStream)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor == 1 {
 			if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {

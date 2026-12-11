@@ -1,4 +1,23 @@
 {
+  "geo_files": [
+    {
+      "path": "geo/geoip.dat",
+      "url": ""
+    }
+  ],
+  "block-inbound": {
+    "countries": [],
+    "ips": []
+  },
+  "allow-inbound": {
+    "countries": [],
+    "ips": []
+  },
+  "block-outbound": {
+    "domains": [],
+    "countries": [],
+    "ips": []
+  },
   "listen_address": ":9000",
   "token": "",
   "logging": {

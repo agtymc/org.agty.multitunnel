@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	egressDirect = "direct"
-	egressSOCKS5 = "socks5"
+	egressDirect   = "direct"
+	egressViaProxy = "proxy"
+	egressSOCKS5   = "socks5" // Legacy pool mode.
 
 	selectFastest      = "fastest"
 	selectAnyAvailable = "any_available"
@@ -29,7 +30,7 @@ const (
 	egressConcurrency  = 32
 )
 
-var errNoEgressProxy = errors.New("no available SOCKS5 egress proxy")
+var errNoEgressProxy = errors.New("no available egress proxy")
 
 type directDialError struct{ cause error }
 
@@ -60,6 +61,8 @@ func (pool *egressPool) openStream(ctx context.Context, target string) (net.Conn
 	}
 	status := mux.OpenFailed
 	switch {
+	case errors.Is(err, errBlockedDestination):
+		status = mux.OpenForbidden
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT):
 		status = mux.OpenTimeout
 	case errors.Is(err, tunnel.ErrProxyConnection), errors.Is(err, tunnel.ErrProxyAuth):
@@ -82,6 +85,7 @@ func (pool *egressPool) openStream(ctx context.Context, target string) (net.Conn
 
 type egressProxy struct {
 	ID       string `json:"id"`
+	Type     string `json:"type"`
 	Address  string `json:"address"`
 	Login    string `json:"login"`
 	Password string `json:"password"`
@@ -102,6 +106,7 @@ type egressPool struct {
 	slots          chan struct{}
 	dialProxy      func(context.Context, tunnel.Proxy, string) (net.Conn, error)
 	dialDirect     func(context.Context, string, string) (net.Conn, error)
+	policy         destinationPolicy
 
 	mu                sync.Mutex
 	proxies           []egressProxyState
@@ -120,11 +125,15 @@ type egressConn struct {
 }
 
 func newEgressPool(cfg egressConfig) (*egressPool, error) {
-	if cfg.Mode == "" {
-		cfg.Mode = egressDirect
-	}
-	if cfg.Mode != egressDirect && cfg.Mode != egressSOCKS5 {
-		return nil, fmt.Errorf("egress.mode must be direct or socks5")
+	mode := cfg.Mode
+	switch mode {
+	case "":
+		mode = egressDirect
+	case egressSOCKS5:
+		mode = egressViaProxy
+	case egressDirect, egressViaProxy:
+	default:
+		return nil, fmt.Errorf("egress.mode must be direct or proxy")
 	}
 	if cfg.Selection == "" {
 		cfg.Selection = selectFastest
@@ -132,12 +141,12 @@ func newEgressPool(cfg egressConfig) (*egressPool, error) {
 	if cfg.Selection != selectFastest && cfg.Selection != selectAnyAvailable {
 		return nil, fmt.Errorf("egress.selection must be fastest or any_available")
 	}
-	if cfg.Mode == egressSOCKS5 && len(cfg.Proxies) == 0 {
-		return nil, fmt.Errorf("egress.proxies must contain at least one proxy in socks5 mode")
+	if mode == egressViaProxy && len(cfg.Proxies) == 0 {
+		return nil, fmt.Errorf("egress.proxies must contain at least one proxy in proxy mode")
 	}
 	var dialer net.Dialer
 	pool := &egressPool{
-		mode:           cfg.Mode,
+		mode:           mode,
 		selection:      cfg.Selection,
 		directFallback: cfg.AllowDirectFallback == nil || *cfg.AllowDirectFallback,
 		slots:          make(chan struct{}, egressConcurrency),
@@ -156,8 +165,22 @@ func newEgressPool(cfg egressConfig) (*egressPool, error) {
 		if _, _, err := tunnel.SplitAddress(proxy.Address); err != nil {
 			return nil, fmt.Errorf("egress.proxies[%d].address: %w", i, err)
 		}
-		if proxy.Password != "" && (proxy.Login == "" || len(proxy.Login) > 255 || len(proxy.Password) > 255) {
-			return nil, fmt.Errorf("egress.proxies[%d]: SOCKS5 login and password must each contain 1–255 bytes", i)
+		if proxy.Type == "" && cfg.Mode != egressViaProxy {
+			proxy.Type = tunnel.SOCKS5
+		}
+		if proxy.Type != tunnel.SOCKS5 && proxy.Type != tunnel.HTTP {
+			return nil, fmt.Errorf("egress.proxies[%d].type must be socks5 or http", i)
+		}
+		if proxy.Password != "" {
+			if proxy.Login == "" {
+				return nil, fmt.Errorf("egress.proxies[%d].login is required when password is set", i)
+			}
+			if proxy.Type == tunnel.SOCKS5 && (len(proxy.Login) > 255 || len(proxy.Password) > 255) {
+				return nil, fmt.Errorf("egress.proxies[%d]: SOCKS5 login and password must each contain at most 255 bytes", i)
+			}
+			if proxy.Type == tunnel.HTTP && strings.Contains(proxy.Login, ":") {
+				return nil, fmt.Errorf("egress.proxies[%d].login cannot contain ':' for HTTP Basic authentication", i)
+			}
 		}
 		pool.proxyIndex[proxy.ID] = len(pool.proxies)
 		pool.proxies = append(pool.proxies, egressProxyState{config: proxy})
@@ -168,9 +191,6 @@ func newEgressPool(cfg egressConfig) (*egressPool, error) {
 // Open selects and connects an egress for a single stream. The caller owns the
 // connection and retains it until the stream ends.
 func (pool *egressPool) Open(ctx context.Context, target string) (egressConn, error) {
-	if _, _, err := tunnel.SplitAddress(target); err != nil {
-		return egressConn{}, fmt.Errorf("invalid destination: %w", err)
-	}
 	ctx, cancel := context.WithTimeout(ctx, egressOpenTimeout)
 	defer cancel()
 	select {
@@ -182,31 +202,37 @@ func (pool *egressPool) Open(ctx context.Context, target string) (egressConn, er
 	if err := ctx.Err(); err != nil {
 		return egressConn{}, err
 	}
+	targets, err := pool.policy.destinations(ctx, target)
+	if err != nil {
+		return egressConn{}, err
+	}
 	if pool.mode == egressDirect {
-		return pool.openDirect(ctx, target, false)
+		return pool.openDirect(ctx, targets, false)
 	}
 	deadline, _ := ctx.Deadline()
 	if pool.directFallback {
 		reserve := min(egressFallbackTime, time.Until(deadline)/3)
 		deadline = deadline.Add(-max(reserve, 0))
 	}
-	result, err := pool.openProxy(ctx, target, deadline)
+	result, err := pool.openProxy(ctx, targets, deadline)
 	if err == nil || !pool.directFallback {
 		return result, err
 	}
 	if ctx.Err() != nil {
 		return egressConn{}, ctx.Err()
 	}
-	result, directErr := pool.openDirect(ctx, target, true)
+	result, directErr := pool.openDirect(ctx, targets, true)
 	if directErr != nil {
 		return egressConn{}, errors.Join(err, fmt.Errorf("direct fallback: %w", directErr))
 	}
 	return result, nil
 }
 
-func (pool *egressPool) openDirect(ctx context.Context, target string, fallback bool) (egressConn, error) {
+func (pool *egressPool) openDirect(ctx context.Context, targets []string, fallback bool) (egressConn, error) {
 	started := time.Now()
-	conn, err := pool.dialDirect(ctx, "tcp", target)
+	conn, err := connectTargets(ctx, targets, func(ctx context.Context, target string) (net.Conn, error) {
+		return pool.dialDirect(ctx, "tcp", target)
+	})
 	elapsed := time.Since(started)
 	pool.recordAttempt("", elapsed, err, fallback)
 	if err != nil {
@@ -215,7 +241,7 @@ func (pool *egressPool) openDirect(ctx context.Context, target string, fallback 
 	return egressConn{Conn: &measuredEgress{Conn: conn, pool: pool, proxyID: ""}, UsedFallback: fallback, ConnectTime: elapsed}, nil
 }
 
-func (pool *egressPool) openProxy(ctx context.Context, target string, deadline time.Time) (egressConn, error) {
+func (pool *egressPool) openProxy(ctx context.Context, targets []string, deadline time.Time) (egressConn, error) {
 	order := pool.candidates(time.Now())
 	lastErr := errNoEgressProxy
 	for i, index := range order {
@@ -231,9 +257,11 @@ func (pool *egressPool) openProxy(ctx context.Context, target string, deadline t
 		share := remaining / time.Duration(len(order)-i)
 		attemptEnd := started.Add(min(remaining, max(share, 500*time.Millisecond)))
 		attempt, cancel := context.WithDeadline(ctx, attemptEnd)
-		conn, err := pool.dialProxy(attempt, tunnel.Proxy{
-			Type: tunnel.SOCKS5, Address: proxy.Address, Login: proxy.Login, Password: proxy.Password,
-		}, target)
+		conn, err := connectTargets(attempt, targets, func(ctx context.Context, target string) (net.Conn, error) {
+			return pool.dialProxy(ctx, tunnel.Proxy{
+				Type: proxy.Type, Address: proxy.Address, Login: proxy.Login, Password: proxy.Password,
+			}, target)
+		})
 		elapsed := time.Since(started)
 		cancel()
 		pool.recordAttempt(proxy.ID, elapsed, err, false)
@@ -249,6 +277,29 @@ func (pool *egressPool) openProxy(ctx context.Context, target string, deadline t
 		lastErr = fmt.Errorf("egress proxy %q: %w", proxy.ID, err)
 	}
 	return egressConn{}, lastErr
+}
+
+func connectTargets(ctx context.Context, targets []string, dial func(context.Context, string) (net.Conn, error)) (net.Conn, error) {
+	deadline, _ := ctx.Deadline()
+	var lastErr error
+	for i, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remaining := len(targets) - i
+		if remaining == 1 {
+			return dial(ctx, target)
+		}
+		budget := time.Until(deadline)
+		attempt, cancel := context.WithTimeout(ctx, min(budget, max(budget/time.Duration(remaining), 300*time.Millisecond)))
+		conn, err := dial(attempt, target)
+		cancel()
+		if err == nil || errors.Is(err, tunnel.ErrProxyConnection) || errors.Is(err, tunnel.ErrProxyAuth) {
+			return conn, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func (pool *egressPool) markUnavailable(index int, now time.Time) {

@@ -7,14 +7,104 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"org.agty.multitunnel/internal/diagnostics"
 )
+
+const minimalClientConfig = `{
+	"server_address":"remote.test:9000",
+	"socks_http_proxy":{"address":"127.0.0.1","socks5_port":1080,"http_port":8080},
+	"tunnels":[{"type":"socks5","address":"127.0.0.1","port":1081}]
+}`
+
+func TestClientConfigNullAndOmittedDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(minimalClientConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	omitted, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withNull := `{
+		"server_address":"remote.test:9000",
+		"socks_http_proxy":{"address":"127.0.0.1","socks5_port":1080,"http_port":8080,"login":null,"password":null},
+		"tunnels":[{"type":"socks5","address":"127.0.0.1","port":1081,"login":null,"password":null}],
+		"token":null,"tls":null,"diagnostics":null,"logging":null
+	}`
+	if err := os.WriteFile(path, []byte(withNull), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg, omitted) {
+		t.Fatal("null fields must load the same configuration as omitted fields")
+	}
+	trust, err := cfg.tlsConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trust.ServerName != "remote.test" || trust.RootCAs != nil {
+		t.Fatal("default TLS must use server_address and system roots")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "run"))
+	if path := diagnostics.SocketPath(cfg.Diagnostics.Socket, dir); path != filepath.Join(dir, "run", "multitunnel", "client.sock") {
+		t.Errorf("unexpected default socket: %q", path)
+	}
+	settings, err := cfg.Logging.Resolve(dir, "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Level != slog.LevelInfo || settings.Path != filepath.Join(dir, "logs", "client.log") ||
+		settings.MaxBytes != 20<<20 || settings.MaxBackups != 5 || settings.MaxAge != 7*24*time.Hour {
+		t.Fatalf("unexpected logging defaults: %+v", settings)
+	}
+	if err := runConfiguredClient(cfg, dir, settings.Path); err == nil || !strings.Contains(err.Error(), "token is required") {
+		t.Fatalf("missing token at startup: %v", err)
+	}
+}
+
+func TestClientConfigRequiresConnectionFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, field := range []string{"server_address", "socks_http_proxy", "tunnels"} {
+		t.Run(field, func(t *testing.T) {
+			for _, null := range []bool{false, true} {
+				var raw map[string]any
+				if err := json.Unmarshal([]byte(minimalClientConfig), &raw); err != nil {
+					t.Fatal(err)
+				}
+				if null {
+					raw[field] = nil
+				} else {
+					delete(raw, field)
+				}
+				data, err := json.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), field) {
+					t.Fatalf("required field %s, null=%t: %v", field, null, err)
+				}
+			}
+		})
+	}
+}
 
 func TestTLSConfigLoadsCustomCAFromConfigDirectory(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

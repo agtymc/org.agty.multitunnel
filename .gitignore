@@ -8,3 +8,4 @@ config.json
 /bin/
 /client/logs/
 /server/logs/
+/server/geo/

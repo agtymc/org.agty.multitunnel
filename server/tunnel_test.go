@@ -240,7 +240,7 @@ func startLoopbackServerWithDiagnostics(t testing.TB, opener mux.Opener, service
 	sessions.service = service
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, listener, serverTLS, sessions) }()
+	go func() { done <- serve(ctx, listener, serverTLS, sessions, inboundPolicy{}) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {

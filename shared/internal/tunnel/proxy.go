@@ -177,12 +177,12 @@ func httpConnect(conn net.Conn, target, login, password string) (net.Conn, error
 		request.Header.Del("Authorization")
 	}
 	if err := request.Write(conn); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: write HTTP CONNECT: %w", ErrProxyConnection, err)
 	}
 	reader := bufio.NewReader(io.LimitReader(conn, 64*1024))
 	response, err := http.ReadResponse(reader, request)
 	if err != nil {
-		return nil, fmt.Errorf("invalid HTTP proxy response")
+		return nil, fmt.Errorf("%w: invalid HTTP proxy response", ErrProxyConnection)
 	}
 	if response.StatusCode/100 != 2 {
 		cause := ErrProxyDestination
@@ -204,4 +204,11 @@ func (conn *bufferedConn) Read(p []byte) (int, error) {
 		return conn.reader.Read(p[:min(len(p), remaining)])
 	}
 	return conn.Conn.Read(p)
+}
+
+func (conn *bufferedConn) CloseWrite() error {
+	if socket, ok := conn.Conn.(interface{ CloseWrite() error }); ok {
+		return socket.CloseWrite()
+	}
+	return conn.Close()
 }

@@ -17,7 +17,7 @@ import (
 
 const registrationTimeout = 30 * time.Second
 
-func serve(ctx context.Context, listener net.Listener, config *tls.Config, sessions sessionRegistrar) error {
+func serve(ctx context.Context, listener net.Listener, config *tls.Config, sessions sessionRegistrar, inbound inboundPolicy) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	var workers sync.WaitGroup
@@ -34,6 +34,10 @@ func serve(ctx context.Context, listener net.Listener, config *tls.Config, sessi
 				return nil
 			}
 			return fmt.Errorf("accept tunnel: %w", err)
+		}
+		if !inbound.permits(raw.RemoteAddr()) {
+			_ = raw.Close()
+			continue
 		}
 		workers.Add(1)
 		go func() {

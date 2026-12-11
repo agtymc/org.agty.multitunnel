@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -23,10 +24,14 @@ import (
 )
 
 type config struct {
-	ListenAddress string         `json:"listen_address"`
-	Token         string         `json:"token"`
-	Egress        egressConfig   `json:"egress"`
-	Logging       logging.Config `json:"logging"`
+	ListenAddress string          `json:"listen_address"`
+	Token         string          `json:"token"`
+	Egress        egressConfig    `json:"egress"`
+	Logging       logging.Config  `json:"logging"`
+	GeoFiles      []geoFile       `json:"geo_files"`
+	BlockOutbound *outboundConfig `json:"block-outbound"`
+	BlockInbound  inboundConfig   `json:"block-inbound"`
+	AllowInbound  inboundConfig   `json:"allow-inbound"`
 	Diagnostics   struct {
 		Enabled bool `json:"enabled"`
 	} `json:"diagnostics"`
@@ -40,8 +45,12 @@ func main() {
 	path := flag.String("config", "config.json", "path to the server JSON configuration")
 	checkOnly := flag.Bool("check-config", false, "validate configuration and exit")
 	generateToken := flag.Bool("generate-token", false, "print a new authentication token and exit")
+	updateGeo := flag.Bool("update-geo", false, "download configured GeoIP files and exit")
 	flag.Parse()
 
+	if *updateGeo && (*generateToken || *checkOnly) {
+		log.Fatal("server: -update-geo must be used on its own")
+	}
 	if *generateToken {
 		var secret [32]byte
 		if _, err := rand.Read(secret[:]); err != nil {
@@ -55,11 +64,39 @@ func main() {
 	if err != nil {
 		log.Fatalf("server: configuration %q: %v", *path, err)
 	}
+	base := filepath.Dir(*path)
+	files, err := resolveGeoFiles(base, cfg.GeoFiles)
+	if err != nil {
+		log.Fatalf("server: configuration %q: %v", *path, err)
+	}
+	countries := slices.Concat(cfg.BlockOutbound.Countries, cfg.BlockInbound.Countries, cfg.AllowInbound.Countries)
+	if *updateGeo {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := updateGeoFiles(ctx, files, countries, geoDownloadClient(), os.Stdout); err != nil {
+			log.Fatalf("server: %v", err)
+		}
+		return
+	}
 	egress, err := newEgressPool(cfg.Egress)
 	if err != nil {
 		log.Fatalf("server: configuration %q: %v", *path, err)
 	}
-	base := filepath.Dir(*path)
+	var catalog geoCatalog
+	if len(countries) > 0 {
+		catalog, err = loadGeoFiles(files, nil)
+		if err != nil {
+			log.Fatalf("server: configuration %q: %v", *path, err)
+		}
+	}
+	egress.policy, err = newDestinationPolicy(*cfg.BlockOutbound, catalog)
+	if err != nil {
+		log.Fatalf("server: configuration %q: %v", *path, err)
+	}
+	inbound, err := newInboundPolicy(cfg.BlockInbound, cfg.AllowInbound, catalog)
+	if err != nil {
+		log.Fatalf("server: configuration %q: %v", *path, err)
+	}
 	settings, err := cfg.Logging.Resolve(base, "server")
 	if err != nil {
 		log.Fatalf("server: configuration %q: %v", *path, err)
@@ -68,10 +105,10 @@ func main() {
 		fmt.Printf("server: configuration %q loaded\n", *path)
 		return
 	}
-	os.Exit(logging.Run(settings, func() error { return runConfiguredServer(cfg, base, egress, settings.Path) }))
+	os.Exit(logging.Run(settings, func() error { return runConfiguredServer(cfg, base, egress, inbound, settings.Path) }))
 }
 
-func runConfiguredServer(cfg config, base string, egress *egressPool, logPath string) error {
+func runConfiguredServer(cfg config, base string, egress *egressPool, inbound inboundPolicy, logPath string) error {
 	if cfg.Token == "" || cfg.TLS.CertFile == "" || cfg.TLS.KeyFile == "" {
 		return fmt.Errorf("token, tls.cert_file and tls.key_file are required to start the listener")
 	}
@@ -95,7 +132,7 @@ func runConfiguredServer(cfg config, base string, egress *egressPool, logPath st
 		slog.Info("in-session server diagnostics enabled")
 	}
 	defer sessions.Close()
-	return serve(ctx, listener, tlsConfig, sessions)
+	return serve(ctx, listener, tlsConfig, sessions, inbound)
 }
 
 func loadConfig(path string) (config, error) {
@@ -104,8 +141,28 @@ func loadConfig(path string) (config, error) {
 		return config{}, err
 	}
 	var cfg config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	wire := struct {
+		*config
+		Outbound json.RawMessage `json:"block-outbound"`
+		Legacy   json.RawMessage `json:"blocking"`
+	}{config: &cfg}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return config{}, err
+	}
+	outbound := wire.Outbound
+	if outbound == nil {
+		outbound = wire.Legacy
+	}
+	if outbound != nil {
+		if err := json.Unmarshal(outbound, &cfg.BlockOutbound); err != nil {
+			return config{}, fmt.Errorf("block-outbound: %w", err)
+		}
+	}
+	if wire.Outbound != nil && cfg.BlockOutbound != nil && wire.Legacy != nil && string(wire.Legacy) != "null" {
+		return config{}, fmt.Errorf("configure only block-outbound or its legacy name blocking")
+	}
+	if cfg.BlockOutbound == nil {
+		cfg.BlockOutbound = &outboundConfig{}
 	}
 	address := cfg.ListenAddress
 	if strings.HasPrefix(address, ":") {
